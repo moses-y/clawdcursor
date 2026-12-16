@@ -98,6 +98,29 @@ const IFRAME_LINES = 60;
 /** At most this many characters of one iframe's text in read_text (#398). */
 const IFRAME_TEXT_CHARS = 1500;
 
+/**
+ * Page side of readText (runs in the browser, so it uses nothing outside itself). Of the elements a selector matches it reads
+ * the first one that is rendered: a closed modal an app keeps in the DOM comes first in document order but is not on screen
+ * (#512). If none is rendered it reads the first and says so. When innerText is empty (the page is still hydrating) it reads
+ * a clone without script, style, noscript and template, whose textContent is code, not page text (#513). null: no match.
+ */
+export function pageReadText(args: { sel: string; max: number }): string | null {
+  const all = Array.from(document.querySelectorAll(args.sel));
+  if (!all.length) return null;
+  const rendered = (e: Element) => e.getClientRects().length > 0 && getComputedStyle(e).visibility !== 'hidden';
+  const hit = all.find(rendered);
+  const el = hit ?? all[0];
+  const noise = 'script,style,noscript,template';
+  let raw = (el as HTMLElement).innerText || '';
+  if (!raw && !el.matches(noise)) {
+    const copy = el.cloneNode(true) as Element;
+    copy.querySelectorAll(noise).forEach(n => n.remove());
+    raw = copy.textContent || '';
+  }
+  const text = raw.replace(/\n{3,}/g, '\n\n').trim().substring(0, args.max);
+  return hit || !text ? text : `[${all.length} match${all.length === 1 ? '' : 'es'}, none visible: the first, which is hidden]\n${text}`;
+}
+
 /** The origin a frame's content runs in: an about:blank / about:srcdoc frame (or one with no URL yet) takes its parent's. */
 function frameOrigin(f: Frame): string {
   for (let x: Frame | null = f; x; x = x.parentFrame()) {
@@ -179,6 +202,8 @@ export interface CDPInteractionResult {
   method?: string;
   value?: string;
   error?: string;
+  /** Title of the tab a navigate went to, read from that tab itself. */
+  title?: string;
   /** Number of elements matched (for queries) */
   matchCount?: number;
   /** Reads the element the act went to, as it shows now (#399): what the caller checks the act against. */
@@ -362,9 +387,11 @@ export class CDPDriver {
    *   only ever used by our own dedicated-profile launcher, so connecting
    *   there means 'dedicated'; any other port means we attached to a browser
    *   someone else put on the wire → 'attached'.
+   * @param opts.quiet Do not log a failed attempt (a probe made on every browser read).
+   * @param opts.timeoutMs How long to wait for the browser to answer (default 15 s).
    * @returns true if connected successfully
    */
-  async connect(port?: number): Promise<boolean> {
+  async connect(port?: number, opts: { quiet?: boolean; timeoutMs?: number } = {}): Promise<boolean> {
     const targetPort = port ?? this.cdpPort;
     // The test fence (core/fence.ts): only the agent's own port, never a browser the user put on the wire.
     const only = fenceCdpOnly(AGENT_CDP_PORT);
@@ -375,7 +402,7 @@ export class CDPDriver {
     try {
       this.browser = await chromium.connectOverCDP(
         `http://127.0.0.1:${targetPort}`,
-        { timeout: 15000 },
+        { timeout: opts.timeoutMs ?? 15000 },
       );
       this.ownsBrowser = true;
       this.connectionMode = targetPort === AGENT_CDP_PORT ? 'dedicated' : 'attached';
@@ -429,7 +456,7 @@ export class CDPDriver {
       console.log(`   🔌 CDPDriver: connected to "${title}" at ${this.activePage.url()}`);
       return true;
     } catch (err) {
-      console.log(`   ❌ CDPDriver: failed to connect to CDP port ${targetPort}: ${err}`);
+      if (!opts.quiet) console.log(`   ❌ CDPDriver: failed to connect to CDP port ${targetPort}: ${err}`);
       this.connectError = await whyNoCdp(targetPort, err);
       return false;
     }
@@ -572,8 +599,14 @@ export class CDPDriver {
     const pg = this.requirePage();
     try {
       await pg.goto(url, { waitUntil: 'domcontentloaded', timeout: 20_000 });
+      // A single-page app renders after DOMContentLoaded, so the next find or
+      // click missed. Wait for the network to go quiet (500 ms with no requests),
+      // for 3 s at most; a page that never settles must not fail the navigate.
+      try { await pg.waitForLoadState('networkidle', { timeout: 3_000 }); } catch { /* cap reached: carry on */ }
       await this.raiseWindow(pg);
-      return { success: true, method: 'goto', value: pg.url() };
+      // Title and URL come from the tab just navigated, not from whichever page was active before.
+      const title = await pg.title().catch(() => undefined);
+      return { success: true, method: 'goto', value: pg.url(), title };
     } catch (err) {
       return { success: false, error: err instanceof Error ? err.message : String(err) };
     }
@@ -585,13 +618,18 @@ export class CDPDriver {
    * apps. Page.bringToFront only selects the tab; the window is raised through
    * the platform adapter by the connected browser's pid, since the user's own
    * Chrome and the agent's can run side by side. Never throws: a failed raise
-   * must not fail the navigation.
+   * must not fail the navigation. Skipped after the user's Stop, or unless they have been quiet for 3 s, as for any window raise.
    */
   private async raiseWindow(pg: Page): Promise<void> {
     try {
       // A pause that came up while the page loaded has the user's keyboard (its reply box): never raise over it.
       const [{ pauseGate }, { foreignOverlayState }] = await Promise.all([import('../core/pause-gate'), import('../core/overlay-state')]);
       if (pauseGate.current() || foreignOverlayState().paused) return;
+      const { isStopped, userQuietForFront } = await import('../core/control');
+      if (isStopped() || !(await userQuietForFront())) {
+        console.warn('   ⚠️ CDPDriver: not raising the browser window (the user pressed Stop or is using the keyboard or mouse)');
+        return;
+      }
       await pg.bringToFront();
       const pid = await this.getBrowserPid();
       if (pid === null) return;
@@ -615,6 +653,17 @@ export class CDPDriver {
     // An externally supplied page is by definition not our dedicated instance.
     this.connectionMode = 'attached';
     console.log(`   🔌 CDPDriver: attached to existing page`);
+  }
+
+  /**
+   * A browser read's way in when nothing is attached: one quiet attempt on AGENT_CDP_PORT, the agent's OWN browser (the
+   * startup connect tries the user's port, so a browser already up on ours stays unattached until now). Never the user's
+   * port and never a launch, which is why attaching without being asked is safe. A local browser answers in milliseconds:
+   * the short wait keeps a port held by something else from stalling every read for connect's full 15 s.
+   */
+  async attachOwn(): Promise<boolean> {
+    if (await this.isConnected()) return true;
+    return this.connect(AGENT_CDP_PORT, { quiet: true, timeoutMs: 3_000 });
   }
 
   /** Check if we're connected and the page is still alive */
@@ -1330,12 +1379,7 @@ export class CDPDriver {
   async readText(selector = 'body', maxLength = 3000, inFrame?: string): Promise<string> {
     const main = this.requirePage().mainFrame();
     // null: no such element in that frame. Cut inside the page, so a long page's full text never crosses CDP.
-    const read = (f: Frame, max: number) => f.evaluate((args: { sel: string; max: number }) => {
-      const el = document.querySelector(args.sel);
-      if (!el) return null;
-      const raw = (el as HTMLElement).innerText || el.textContent || '';
-      return raw.replace(/\n{3,}/g, '\n\n').trim().substring(0, args.max);
-    }, { sel: selector, max });
+    const read = (f: Frame, max: number) => f.evaluate(pageReadText, { sel: selector, max });
     // With `inFrame`: only the iframes it names. Without: the page, then its same-origin iframes (an iframe's text is not
     // in its parent's innerText), each in the room left and at most IFRAME_TEXT_CHARS; a cross-origin one is named, not read.
     const kids = await this.childFrames();
@@ -1361,6 +1405,7 @@ export class CDPDriver {
       foreign.size ? `[cross-origin iframe${foreign.size === 1 ? '' : 's'} not read: ${[...foreign].join(', ')}. To read one, pass frame:"<its origin>"]` : '',
     ].filter(Boolean).join('\n');
     if (own === null && !out) throw new Error(`element not found: "${selector}" in ${await this.searched(inFrame)}`);   // a miss is an error, not page content
+    if (own === '' && !out) out = '[page has no visible text yet]';   // an empty read is said, never filled with script text
     out = out.substring(0, maxLength);
     return notes ? `${out}\n\n${notes}` : out;
   }

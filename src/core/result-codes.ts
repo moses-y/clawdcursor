@@ -143,14 +143,18 @@ const RULES: Rule[] = [
     hint: 'the control shows another option than the one asked for: the pick did not take; read its options, then pick again', next: REREAD },
   { code: 'REPEATED', outcome: 'failed', test: /repeat guard/i,
     hint: 'the same call kept repeating without progress; change the approach' },
+  // open_app was given a command line or a path (platform/app-aliases.ts): the call is wrong, and open_file is the one that runs it.
+  { code: 'INVALID_ARGS', outcome: 'failed', test: /open_app takes an application name only/i,
+    hint: 'open_app takes an app name only; nothing ran', next: { mcp: 'window {"action":"open_file","path":"<path>"}' } },
   { code: 'INVALID_ARGS', outcome: 'failed',
     test: /unknown action|missing required field|is required|must be (?:a )?finite|expect rejected|done_when rejected|NOT EXECUTED|invalid (?:arguments|args|json)/i,
     hint: 'fix the arguments; nothing ran' },
   { code: 'TIMEOUT', outcome: 'failed', test: /timed out|PSRunner timeout|ETIMEDOUT/i,
     hint: 'the app may be busy; read the screen again, then retry once', next: REREAD },
-  // MCP's navigate attaches by itself.
+  // A browser read tries the agent's own browser first (attachOwn), so this means there is none to attach to yet. `connect`
+  // attaches to it or launches it; no URL is needed (navigate attaches by itself too, but a caller with no URL gives up).
   { code: 'NOT_CONNECTED', outcome: 'failed', test: /not connected|no browser (?:is )?connected|ECONNREFUSED/i,
-    hint: 'no browser session', next: { mcp: 'browser {"action":"navigate","url":"<url>"}' } },
+    hint: 'no browser session', next: { mcp: 'browser {"action":"connect"}' } },
   // The element WAS found; this verb does not apply to it ("TogglePattern not supported", "element cannot expand or collapse").
   // Before NOT_FOUND: an invoke miss is worded "missed — <reason>", and the reason decides which of the two it is.
   // Found, but the element is switched off: no verb and no click at its bounds will do anything.
@@ -218,6 +222,12 @@ const RULES: Rule[] = [
   { code: 'NOT_FOUND', outcome: 'failed',
     test: /(?:element|window|field|button|option|item|tab|target) (?:was )?not found|not found: name=|missed —|no elements? (?:found|named)|no_clickable_target|no (?:editable )?field named|no option named|no (?:open )?window (?:matching|named)|no (?:open )?window (?:or running app )?(?:matches|belongs to)|no window has a title containing/i,
     hint: 'nothing matched; the name may differ or the element is off screen', next: REREAD },
+  // accessibility focus on a name the platform could not focus (an app name on Linux: "grab_focus failed"). The platform's own
+  // reason sits in an untrusted block, so only the opening is matched; the window tool focuses an app by name. Last, so a
+  // reason that says "not found" is still NOT_FOUND.
+  { code: 'ACTION_FAILED', outcome: 'failed', test: /^Could not focus ""/,
+    hint: 'that name could not be focused as an element; to focus an app, use the window tool',
+    next: { mcp: 'window {"action":"focus","processName":"<your app>"}' } },
 ];
 
 /**

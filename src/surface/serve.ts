@@ -14,7 +14,7 @@ import { createToolContext } from './tool-context';
 import { captureConsole } from './log-buffer';
 import { createMcpServer, servedTools, startMcpStdio, startMcpHttp, type McpServerHandle } from './mcp-server';
 import { createUtilityServer, describeRoutes } from './http-utility';
-import { initServerToken } from './auth';
+import { dashboardKey, initServerToken } from './auth';
 import { endAllSessions, reportUncleanExits } from './session-log';
 import { startAgentLiveLog, type LiveLog } from './live-log';
 import { claimPidFile, releasePidFile, recordLockPort, isProcessAlive, DAEMON_LOCK } from './pidfile';
@@ -22,9 +22,12 @@ import { spoolBeforeExit } from '../core/observability/telemetry';
 import { logger } from '../core/observability/logger';
 import { controlBanner } from '../core/banner';
 import { stopControl, resumeControl, isStopped } from '../core/control';
+import { chooseLinuxDisplay } from '../platform/x-display';
 import { ensureHostAppRunning } from '../platform/native-helper';
 import { closeStaleAgentBrowser } from '../platform/agent-browser-life';
-import { TOKEN_PATH } from '../paths';
+import { DATA_DIR, TOKEN_PATH } from '../paths';
+import { writeFileSync } from 'fs';
+import { join } from 'path';
 
 export type Transport = 'stdio' | 'http';
 
@@ -49,6 +52,15 @@ export interface ServeOptions {
 // use, tunnel the port with the same port on both ends (auth.ts checks the Host):
 // `ssh -L 3847:127.0.0.1:3847 user@host`.
 const BIND_HOST = '127.0.0.1';
+
+/**
+ * A host that starts the server without DISPLAY (the MCP SDK's default env) gets the running X display, before any
+ * native module opens the screen (#522). Logs through the console, so on stdio it runs after the redirect to stderr.
+ */
+function chooseDisplayForHost(): void {
+  const chosen = chooseLinuxDisplay();
+  if (chosen) console.log(`[clawdcursor] DISPLAY was not set; using the X display ${chosen.display} (${chosen.socket}, owner uid ${chosen.uid}).`);
+}
 
 export async function serveMcp(opts: ServeOptions): Promise<void> {
   if (opts.transport === 'stdio') await serveStdio(opts);
@@ -137,6 +149,8 @@ async function serveStdio(opts: ServeOptions): Promise<void> {
   console.dir = (obj: unknown) => stderrWrite('', [obj]);
   console.table = (data: unknown) => stderrWrite('', [data]);
 
+  chooseDisplayForHost();
+
   // Consent gate — REQUIRED before any tool runs, but NON-FATAL to startup.
   // Exiting here made the host show an opaque "MCP server failed" with no
   // reason: the message only goes to stderr, which most editor hosts hide.
@@ -193,6 +207,7 @@ async function serveStdio(opts: ServeOptions): Promise<void> {
 }
 
 async function serveHttp(opts: ServeOptions): Promise<void> {
+  chooseDisplayForHost();
   const existingPid = claimPidFile(DAEMON_LOCK);
   if (existingPid !== null) {
     console.error(`${e('❌', '[ERR]')} clawdcursor agent is already running (pid ${existingPid}). Run \`clawdcursor stop\` first.`);
@@ -277,6 +292,10 @@ async function serveHttp(opts: ServeOptions): Promise<void> {
     console.log(`\n${pc.green(`${e('🌐', '[NET]')} API server:`)} http://${BIND_HOST}:${resolved.port}`);
     console.log(`${pc.yellow(`${e('🔑', '[KEY]')} Auth token:`)} ${serverToken.slice(0, 8)}...`);
     console.log(pc.gray(`   (full token saved to ${TOKEN_PATH})`));
+    // The dashboard sets its token cookie only for this link (dashboard.ts). Saved owner-only for a daemon with no terminal.
+    const dashboardUrl = `http://${BIND_HOST}:${resolved.port}/?key=${dashboardKey()}`;
+    try { writeFileSync(join(DATA_DIR, 'dashboard-url'), dashboardUrl + '\n', { encoding: 'utf-8', mode: 0o600 }); } catch { /* the print below still has it */ }
+    console.log(`${pc.green(`${e('📊', '[WEB]')} Dashboard:`)} ${dashboardUrl}`);
     console.log(`\nHTTP routes (agents use MCP at /mcp: the ${compact ? 'compact' : 'granular'} surface, ${toolCount} tools):`);
     for (const line of describeRoutes()) console.log(`  ${line}`);
     if (!compact) {
